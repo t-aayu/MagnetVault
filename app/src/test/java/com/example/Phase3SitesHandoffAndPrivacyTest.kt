@@ -437,6 +437,115 @@ class Phase3SitesHandoffAndPrivacyTest {
     }
 
     @Test
+    fun `pinned site address can be customized persistently with http exception support and reset to default`() {
+        val (_, cloud) = createLocalRepo()
+        val gateway = RecordingHandoffGateway()
+        val handoff = MagnetHandoffController(gateway)
+        val messages = mutableListOf<String>()
+
+        lateinit var capturedSession: com.example.ui.browser.SitesBrowserSessionState
+
+        composeRule.setContent {
+            val session = rememberSitesBrowserSessionState().also { capturedSession = it }
+            MagnetVaultTheme(appearanceMode = AppAppearanceMode.OBSIDIAN) {
+                InAppBrowserScreen(
+                    cloudSyncRepo = cloud,
+                    handoffController = handoff,
+                    sessionState = session,
+                    mirrorConfigs = IndexerSource.entries.associateWith { MirrorConfig(it) },
+                    torrentBoxOpenMode = WebsiteOpenMode.IN_APP,
+                    customDnsConfig = CustomDnsConfig(CustomDnsPreset.ADGUARD),
+                    requestedUrl = null,
+                    requestNonce = 0,
+                    onApplyHandoffFeedback = {},
+                    onShowMessage = { messages += it }
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("sites_home_list")
+            .performScrollToNode(hasTestTag("site_chip_preset_1337x"))
+
+        // Open Edit dialog for pinned site 1337x
+        composeRule.onNodeWithTag("edit_pinned_site_preset_1337x").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("pinned_site_default_url_label").assertIsDisplayed()
+
+        // HTTP URL without exception switch is rejected
+        composeRule.onNodeWithTag("pinned_site_url_input").performTextClearance()
+        composeRule.onNodeWithTag("pinned_site_url_input").performTextInput("http://legacy.1337x-mirror.org")
+        composeRule.onNodeWithTag("pinned_site_save_button").performClick()
+        composeRule.waitForIdle()
+        assertTrue(messages.any { it.contains("https://", ignoreCase = true) })
+        assertTrue(runBlocking { LocalPrefsStore(context).pinnedSiteOverridesFlow.first().isEmpty() })
+
+        // Save valid HTTPS mirror override
+        composeRule.onNodeWithTag("pinned_site_url_input").performTextClearance()
+        composeRule.onNodeWithTag("pinned_site_url_input").performTextInput("https://1337x.hashhackers.com")
+        composeRule.onNodeWithTag("pinned_site_save_button").performClick()
+
+        waitUntilIdleLooper {
+            runBlocking {
+                LocalPrefsStore(context).pinnedSiteOverridesFlow.first()["preset_1337x"] == "https://1337x.hashhackers.com"
+            }
+        }
+        waitUntilIdleLooper {
+            composeRule.onAllNodesWithText("1337x.hashhackers.com • Custom address").fetchSemanticsNodes().isNotEmpty()
+        }
+
+        // Opening pinned site uses the custom address
+        composeRule.onNodeWithTag("site_chip_preset_1337x").performClick()
+        composeRule.waitForIdle()
+        assertEquals("https://1337x.hashhackers.com", capturedSession.currentUrl)
+        composeRule.onNodeWithText("1337x.hashhackers.com").assertIsDisplayed()
+
+        // Return to Sites directory, test HTTP exception override works seamlessly without prompt
+        composeRule.onNodeWithTag("browser_sites_home_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("sites_home_list")
+            .performScrollToNode(hasTestTag("site_chip_preset_1337x"))
+        composeRule.onNodeWithTag("edit_pinned_site_preset_1337x").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("pinned_site_url_input").performTextClearance()
+        composeRule.onNodeWithTag("pinned_site_url_input").performTextInput("http://legacy.1337x-mirror.org")
+        composeRule.onNodeWithTag("pinned_site_allow_http_switch").performClick()
+        composeRule.onNodeWithTag("pinned_site_save_button").performClick()
+
+        waitUntilIdleLooper {
+            runBlocking {
+                LocalPrefsStore(context).pinnedSiteOverridesFlow.first()["preset_1337x"] == "http://legacy.1337x-mirror.org"
+            }
+        }
+        composeRule.onNodeWithTag("site_chip_preset_1337x").performClick()
+        composeRule.waitForIdle()
+        assertEquals("http://legacy.1337x-mirror.org", capturedSession.currentUrl)
+        assertNull(capturedSession.errorState)
+
+        // Return and reset back to default address
+        composeRule.onNodeWithTag("browser_sites_home_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("sites_home_list")
+            .performScrollToNode(hasTestTag("site_chip_preset_1337x"))
+        composeRule.onNodeWithTag("edit_pinned_site_preset_1337x").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("pinned_site_reset_default_button").performClick()
+
+        waitUntilIdleLooper {
+            runBlocking {
+                LocalPrefsStore(context).pinnedSiteOverridesFlow.first().isEmpty()
+            }
+        }
+        waitUntilIdleLooper {
+            composeRule.onAllNodesWithText("legacy.1337x-mirror.org", substring = true).fetchSemanticsNodes().isEmpty() &&
+                composeRule.onAllNodesWithText("1337x.to", useUnmergedTree = true).fetchSemanticsNodes().size >= 2
+        }
+        composeRule.onNodeWithTag("site_chip_preset_1337x").performClick()
+        composeRule.waitForIdle()
+        assertEquals("https://1337x.to", capturedSession.currentUrl)
+    }
+
+    @Test
     fun `app preserves active sites tab state across tab switches and handles single and multi share intents`() {
         val indexerRepo = IndexerAggregatorRepository(ioDispatcher = Dispatchers.Default)
         val handoff = MagnetHandoffController(RecordingHandoffGateway())

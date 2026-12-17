@@ -40,11 +40,21 @@ fun InAppBrowserScreen(
 ) {
     val scope = rememberCoroutineScope()
     val customSites by cloudSyncRepo.observeCustomSites().collectAsStateWithLifecycle(initialValue = emptyList())
+    val pinnedSiteOverrides by cloudSyncRepo.observePinnedSiteOverrides().collectAsStateWithLifecycle(initialValue = emptyMap())
     val bookmarkedIds by cloudSyncRepo.observeActiveBookmarkMatchKeys().collectAsStateWithLifecycle(initialValue = emptySet())
 
-    val configuredHttpHosts = remember(customSites, mirrorConfigs) {
+    val defaultPinnedUrls = remember { PINNED_PRESET_SITES.associate { it.id to it.url } }
+    val effectivePinnedSites = remember(pinnedSiteOverrides) {
+        PINNED_PRESET_SITES.map { base ->
+            val overrideUrl = pinnedSiteOverrides[base.id]
+            if (!overrideUrl.isNullOrBlank()) base.copy(url = overrideUrl) else base
+        }
+    }
+
+    val configuredHttpHosts = remember(customSites, effectivePinnedSites, mirrorConfigs) {
         val urls = buildList {
             customSites.forEach { add(it.url) }
+            effectivePinnedSites.forEach { add(it.url) }
             mirrorConfigs.values.forEach { cfg -> addAll(cfg.mirrors) }
         }
         BrowserUrlPolicy.extractHttpHosts(urls)
@@ -103,7 +113,8 @@ fun InAppBrowserScreen(
     } else {
         SitesHomeContent(
             customSites = customSites,
-            pinnedSites = PINNED_PRESET_SITES,
+            pinnedSites = effectivePinnedSites,
+            defaultPinnedUrls = defaultPinnedUrls,
             sessionState = sessionState,
             onOpenUrl = { raw ->
                 sessionState.navigate(
@@ -130,6 +141,29 @@ fun InAppBrowserScreen(
             },
             onRemoveCustomSite = { siteId ->
                 scope.launch { cloudSyncRepo.removeCustomSite(siteId) }
+            },
+            onUpdatePinnedSiteUrl = { siteId, validUrl ->
+                scope.launch {
+                    val defaultUrl = defaultPinnedUrls[siteId]
+                    val matchesDefault = defaultUrl != null &&
+                        validUrl.trimEnd('/').equals(defaultUrl.trimEnd('/'), ignoreCase = true)
+                    if (matchesDefault) {
+                        cloudSyncRepo.resetPinnedSiteOverride(siteId)
+                            .onSuccess { onShowMessage("Restored default address") }
+                            .onFailure { onShowMessage("Could not restore default address") }
+                    } else {
+                        cloudSyncRepo.setPinnedSiteOverride(siteId, validUrl)
+                            .onSuccess { onShowMessage("Saved pinned site address") }
+                            .onFailure { onShowMessage("Could not save pinned site address") }
+                    }
+                }
+            },
+            onResetPinnedSiteUrl = { siteId ->
+                scope.launch {
+                    cloudSyncRepo.resetPinnedSiteOverride(siteId)
+                        .onSuccess { onShowMessage("Restored default address") }
+                        .onFailure { onShowMessage("Could not restore default address") }
+                }
             },
             onShowMessage = onShowMessage
         )

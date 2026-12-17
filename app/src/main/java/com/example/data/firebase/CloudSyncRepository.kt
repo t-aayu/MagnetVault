@@ -220,6 +220,18 @@ class CloudSyncRepository(
     suspend fun removeCustomSite(siteId: String): Result<Unit> =
         localRepo.removeCustomSite(siteId)
 
+    // --- PINNED SITE ADDRESS OVERRIDES (LOCAL PREFS) ---
+    fun observePinnedSiteOverrides(): Flow<Map<String, String>> =
+        prefsStore.pinnedSiteOverridesFlow
+
+    suspend fun setPinnedSiteOverride(siteId: String, normalizedUrl: String): Result<Unit> = runCatching {
+        prefsStore.setPinnedSiteOverride(siteId, normalizedUrl)
+    }
+
+    suspend fun resetPinnedSiteOverride(siteId: String): Result<Unit> = runCatching {
+        prefsStore.resetPinnedSiteOverride(siteId)
+    }
+
     // --- MIRROR CONFIGS ---
     fun observeMirrorConfigs(): Flow<Map<IndexerSource, MirrorConfig>> =
         localRepo.observeMirrorConfigs()

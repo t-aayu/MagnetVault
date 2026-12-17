@@ -17,9 +17,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Add
@@ -28,6 +30,7 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -66,6 +69,7 @@ import com.example.ui.theme.ambientGlassBackdrop
 fun SitesHomeContent(
     customSites: List<CustomSite>,
     pinnedSites: List<CustomSite>,
+    defaultPinnedUrls: Map<String, String> = emptyMap(),
     sessionState: SitesBrowserSessionState,
     onOpenUrl: (String) -> Unit,
     onResumeActiveSession: () -> Unit,
@@ -73,6 +77,8 @@ fun SitesHomeContent(
     onAddCustomSite: (name: String, normalizedUrl: String) -> Unit,
     onUpdateCustomSite: (siteId: String, name: String, normalizedUrl: String) -> Unit,
     onRemoveCustomSite: (siteId: String) -> Unit,
+    onUpdatePinnedSiteUrl: (siteId: String, normalizedUrl: String) -> Unit = { _, _ -> },
+    onResetPinnedSiteUrl: (siteId: String) -> Unit = {},
     onShowMessage: (String) -> Unit
 ) {
     val telemetry = LocalTelemetryColors.current
@@ -84,6 +90,10 @@ fun SitesHomeContent(
     var dialogName by remember { mutableStateOf("") }
     var dialogUrl by remember { mutableStateOf("https://") }
     var dialogAllowHttp by remember { mutableStateOf(false) }
+
+    var editingPinnedSite by remember { mutableStateOf<CustomSite?>(null) }
+    var pinnedDialogUrl by remember { mutableStateOf("") }
+    var pinnedDialogAllowHttp by remember { mutableStateOf(false) }
 
     fun openAddDialog() {
         editingSite = null
@@ -99,6 +109,12 @@ fun SitesHomeContent(
         dialogUrl = site.url
         dialogAllowHttp = site.url.startsWith("http://", ignoreCase = true)
         showSiteDialog = true
+    }
+
+    fun openPinnedEditDialog(site: CustomSite) {
+        editingPinnedSite = site
+        pinnedDialogUrl = site.url
+        pinnedDialogAllowHttp = site.url.startsWith("http://", ignoreCase = true)
     }
 
     LazyColumn(
@@ -305,19 +321,30 @@ fun SitesHomeContent(
 
         item(key = "pinned_sites_header") {
             Spacer(modifier = Modifier.height(2.dp))
-            Text(
-                text = "PINNED SITES",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.tertiary,
-                fontWeight = FontWeight.SemiBold
-            )
+            Column {
+                Text(
+                    text = "PINNED SITES",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.tertiary,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "Edit any site to point to a working mirror or restore its default",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
 
         items(pinnedSites, key = { "pinned_${it.id}" }) { site ->
+            val defaultUrl = defaultPinnedUrls[site.id]
+            val isOverridden = defaultUrl != null &&
+                !site.url.trimEnd('/').equals(defaultUrl.trimEnd('/'), ignoreCase = true)
             SiteDirectoryRow(
                 site = site,
+                isOverriddenPinned = isOverridden,
                 onClick = { onOpenUrl(site.url) },
-                onEdit = null,
+                onEdit = { openPinnedEditDialog(site) },
                 onRemove = null
             )
         }
@@ -333,7 +360,10 @@ fun SitesHomeContent(
             shape = RoundedCornerShape(18.dp),
             title = { Text(if (isEdit) "Edit Custom Site" else "Add Custom Website") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                     Text(
                         text = "HTTPS is enforced by default. Enable the HTTP exception only for legacy mirrors without HTTPS.",
                         style = MaterialTheme.typography.bodySmall,
@@ -440,11 +470,163 @@ fun SitesHomeContent(
             }
         )
     }
+
+    val pinnedTarget = editingPinnedSite
+    if (pinnedTarget != null) {
+        val defaultUrl = defaultPinnedUrls[pinnedTarget.id] ?: pinnedTarget.url
+        val isCurrentlyOverridden = !pinnedTarget.url.trimEnd('/').equals(defaultUrl.trimEnd('/'), ignoreCase = true)
+        val inputDiffersFromDefault = !pinnedDialogUrl.trim().trimEnd('/').equals(defaultUrl.trimEnd('/'), ignoreCase = true)
+
+        AlertDialog(
+            onDismissRequest = { editingPinnedSite = null },
+            containerColor = MaterialTheme.colorScheme.surface,
+            titleContentColor = MaterialTheme.colorScheme.onSurface,
+            textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+            shape = RoundedCornerShape(18.dp),
+            title = { Text("Edit ${pinnedTarget.name} Address") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Your custom address stays saved across restarts until you change it or switch back to the default.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, telemetry.cardBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "DEFAULT ADDRESS",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.tertiary,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = defaultUrl,
+                                    style = TelemetryMonoStyle,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.testTag("pinned_site_default_url_label")
+                                )
+                            }
+                            TextButton(
+                                onClick = {
+                                    onResetPinnedSiteUrl(pinnedTarget.id)
+                                    editingPinnedSite = null
+                                },
+                                enabled = isCurrentlyOverridden || inputDiffersFromDefault,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("pinned_site_reset_default_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Restore,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Default")
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = pinnedDialogUrl,
+                        onValueChange = { pinnedDialogUrl = it },
+                        label = { Text("Website URL") },
+                        placeholder = { Text(defaultUrl) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = telemetry.glassSurfaceElevated,
+                            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            focusedBorderColor = MaterialTheme.colorScheme.primary,
+                            unfocusedBorderColor = telemetry.cardBorder
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("pinned_site_url_input")
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Allow HTTP mirror exception",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Keep off unless this mirror has no HTTPS",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = pinnedDialogAllowHttp,
+                            onCheckedChange = { pinnedDialogAllowHttp = it },
+                            modifier = Modifier.testTag("pinned_site_allow_http_switch")
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val valid = BrowserUrlPolicy.validateCustomSiteUrl(
+                            raw = pinnedDialogUrl,
+                            allowLegacyHttpMirror = pinnedDialogAllowHttp
+                        )
+                        if (valid == null) {
+                            onShowMessage(
+                                if (pinnedDialogAllowHttp) {
+                                    "Enter a valid https:// or http:// website URL"
+                                } else {
+                                    "Enter an https:// URL or enable the HTTP mirror exception"
+                                }
+                            )
+                        } else {
+                            onUpdatePinnedSiteUrl(pinnedTarget.id, valid)
+                            editingPinnedSite = null
+                        }
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("pinned_site_save_button")
+                ) {
+                    Text("Save Address")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { editingPinnedSite = null },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
 }
 
 @Composable
 private fun SiteDirectoryRow(
     site: CustomSite,
+    isOverriddenPinned: Boolean = false,
     onClick: () -> Unit,
     onEdit: (() -> Unit)?,
     onRemove: (() -> Unit)?
@@ -452,6 +634,12 @@ private fun SiteDirectoryRow(
     val telemetry = LocalTelemetryColors.current
     val host = remember(site.url) { BrowserUrlPolicy.formatHostLabel(site.url) }
     val isHttpException = site.url.startsWith("http://", ignoreCase = true)
+    val subtitleText = when {
+        isHttpException && isOverriddenPinned -> "$host • Custom • HTTP exception"
+        isHttpException -> "$host • HTTP exception"
+        isOverriddenPinned -> "$host • Custom address"
+        else -> host
+    }
 
     GlassCard(
         shape = RoundedCornerShape(14.dp),
@@ -465,7 +653,7 @@ private fun SiteDirectoryRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = 58.dp)
-                .padding(start = 14.dp, end = if (site.isCustom) 4.dp else 14.dp, top = 8.dp, bottom = 8.dp),
+                .padding(start = 14.dp, end = if (onEdit != null || onRemove != null) 4.dp else 14.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Surface(
@@ -497,9 +685,13 @@ private fun SiteDirectoryRow(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = if (isHttpException) "$host • HTTP exception" else host,
+                    text = subtitleText,
                     style = TelemetryMonoStyle,
-                    color = if (isHttpException) telemetry.leecherAmber else MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = when {
+                        isHttpException -> telemetry.leecherAmber
+                        isOverriddenPinned -> MaterialTheme.colorScheme.primary
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -528,6 +720,20 @@ private fun SiteDirectoryRow(
                         imageVector = Icons.Filled.DeleteOutline,
                         contentDescription = "Remove ${site.name}",
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            } else if (!site.isCustom && onEdit != null) {
+                IconButton(
+                    onClick = onEdit,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("edit_pinned_site_${site.id}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Edit,
+                        contentDescription = "Edit address for ${site.name}",
+                        tint = if (isOverriddenPinned) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(18.dp)
                     )
                 }

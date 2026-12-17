@@ -62,6 +62,7 @@ class LocalPrefsStore(private val context: Context) {
         val LOCAL_MIRRORS_JSON = stringPreferencesKey("local_mirrors_json")
         val SYNC_ACCOUNT_PREFS_JSON = stringPreferencesKey("sync_account_prefs_json")
         val ACTIVE_SYNC_UID = stringPreferencesKey("active_sync_uid")
+        val PINNED_SITE_OVERRIDES_JSON = stringPreferencesKey("pinned_site_overrides_json")
     }
 
     val appearanceModeFlow: Flow<AppAppearanceMode> = context.magnetVaultDataStore.data.map { prefs ->
@@ -259,6 +260,39 @@ class LocalPrefsStore(private val context: Context) {
         context.magnetVaultDataStore.edit { prefs ->
             val updated = decodeCustomSites(prefs[Keys.CUSTOM_SITES_JSON]).filterNot { it.id == siteId }
             prefs[Keys.CUSTOM_SITES_JSON] = encodeCustomSites(updated)
+        }
+    }
+
+    // --- PINNED SITE URL OVERRIDES ---
+    val pinnedSiteOverridesFlow: Flow<Map<String, String>> = context.magnetVaultDataStore.data.map { prefs ->
+        decodePinnedSiteOverrides(prefs[Keys.PINNED_SITE_OVERRIDES_JSON])
+    }
+
+    suspend fun setPinnedSiteOverride(siteId: String, normalizedUrl: String) {
+        val cleanId = siteId.trim()
+        val cleanUrl = normalizedUrl.trim()
+        if (cleanId.isBlank()) return
+        if (!cleanUrl.startsWith("https://", ignoreCase = true) && !cleanUrl.startsWith("http://", ignoreCase = true)) {
+            return
+        }
+        context.magnetVaultDataStore.edit { prefs ->
+            val current = decodePinnedSiteOverrides(prefs[Keys.PINNED_SITE_OVERRIDES_JSON]).toMutableMap()
+            current[cleanId] = cleanUrl
+            prefs[Keys.PINNED_SITE_OVERRIDES_JSON] = encodePinnedSiteOverrides(current)
+        }
+    }
+
+    suspend fun resetPinnedSiteOverride(siteId: String) {
+        val cleanId = siteId.trim()
+        if (cleanId.isBlank()) return
+        context.magnetVaultDataStore.edit { prefs ->
+            val current = decodePinnedSiteOverrides(prefs[Keys.PINNED_SITE_OVERRIDES_JSON]).toMutableMap()
+            current.remove(cleanId)
+            if (current.isEmpty()) {
+                prefs.remove(Keys.PINNED_SITE_OVERRIDES_JSON)
+            } else {
+                prefs[Keys.PINNED_SITE_OVERRIDES_JSON] = encodePinnedSiteOverrides(current)
+            }
         }
     }
 
@@ -589,6 +623,31 @@ class LocalPrefsStore(private val context: Context) {
                             syncMirrors = obj.optBoolean("syncMirrors", false)
                         )
                     )
+                }
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun encodePinnedSiteOverrides(map: Map<String, String>): String {
+        val root = JSONObject()
+        map.forEach { (siteId, url) ->
+            root.put(siteId, url)
+        }
+        return root.toString()
+    }
+
+    private fun decodePinnedSiteOverrides(raw: String?): Map<String, String> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        return runCatching {
+            val root = JSONObject(raw)
+            buildMap {
+                val keys = root.keys()
+                while (keys.hasNext()) {
+                    val siteId = keys.next().trim()
+                    val url = root.optString(siteId, "").trim()
+                    if (siteId.isNotBlank() && (url.startsWith("https://", ignoreCase = true) || url.startsWith("http://", ignoreCase = true))) {
+                        put(siteId, url)
+                    }
                 }
             }
         }.getOrDefault(emptyMap())
