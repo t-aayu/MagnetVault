@@ -1,6 +1,10 @@
 package com.example.ui.search
 
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -31,6 +35,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ErrorOutline
@@ -62,16 +67,23 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -100,6 +112,7 @@ import com.example.ui.theme.LocalTelemetryColors
 import com.example.ui.theme.TelemetryMonoStyle
 import com.example.ui.theme.ambientGlassBackdrop
 import com.example.viewmodel.SearchViewModel
+import kotlinx.coroutines.launch
 
 @Composable
 fun SearchScreen(
@@ -117,17 +130,116 @@ fun SearchScreen(
     onShowMessage: (String) -> Unit
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
-    val groups by viewModel.displayedGroups.collectAsStateWithLifecycle()
+    val derivedGroups by viewModel.derivedGroupsState.collectAsStateWithLifecycle()
     val trending by viewModel.trendingResults.collectAsStateWithLifecycle()
     val bookmarkedIds by viewModel.bookmarkedIds.collectAsStateWithLifecycle()
+    val activeMatchKeys by viewModel.activeBookmarkMatchKeys.collectAsStateWithLifecycle()
     val recentSearches by viewModel.recentSearches.collectAsStateWithLifecycle()
     val searchHistoryEnabled by viewModel.searchHistoryEnabled.collectAsStateWithLifecycle()
     val selectedGroup by viewModel.selectedGroup.collectAsStateWithLifecycle()
     val pastedMagnetGroup by viewModel.pastedMagnetGroup.collectAsStateWithLifecycle()
 
+    val context = LocalContext.current
+    val isInspection = LocalInspectionMode.current
+    val animationsEnabled = remember(context, isInspection) {
+        if (isInspection) {
+            false
+        } else {
+            runCatching {
+                Settings.Global.getFloat(
+                    context.contentResolver,
+                    Settings.Global.ANIMATOR_DURATION_SCALE,
+                    1f
+                ) > 0f
+            }.getOrDefault(true)
+        }
+    }
+    val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
     val telemetry = LocalTelemetryColors.current
     val listState = rememberLazyListState()
+
+    // Anchor-preserving scroll stability state for streamed updates
+    var presentedSessionId by remember { mutableLongStateOf(0L) }
+    var presentedFilterRevision by remember { mutableLongStateOf(0L) }
+    var presentedGroups by remember { mutableStateOf<List<CanonicalReleaseGroup>>(emptyList()) }
+    var stagedGroups by remember { mutableStateOf<List<CanonicalReleaseGroup>?>(null) }
+
+    val isContextSwitch = state.hasSearched &&
+        derivedGroups.sessionId == state.sessionId &&
+        (presentedSessionId != derivedGroups.sessionId || presentedFilterRevision != derivedGroups.filterRevision)
+
+    val visibleGroups = when {
+        !state.hasSearched -> emptyList()
+        derivedGroups.sessionId != state.sessionId -> emptyList()
+        isContextSwitch -> derivedGroups.groups
+        else -> presentedGroups
+    }
+
+    LaunchedEffect(state.hasSearched, state.sessionId, derivedGroups) {
+        if (!state.hasSearched) {
+            presentedSessionId = 0L
+            presentedFilterRevision = 0L
+            presentedGroups = emptyList()
+            stagedGroups = null
+            return@LaunchedEffect
+        }
+        if (derivedGroups.sessionId != state.sessionId) {
+            return@LaunchedEffect
+        }
+
+        val switchedContext = presentedSessionId != derivedGroups.sessionId ||
+            presentedFilterRevision != derivedGroups.filterRevision
+
+        if (switchedContext) {
+            presentedSessionId = derivedGroups.sessionId
+            presentedFilterRevision = derivedGroups.filterRevision
+            presentedGroups = derivedGroups.groups
+            stagedGroups = null
+            if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
+                listState.scrollToItem(0)
+            }
+            return@LaunchedEffect
+        }
+
+        val currentPresented = presentedGroups
+        val incoming = derivedGroups.groups
+        val atTop = listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
+
+        if (currentPresented.isEmpty() || atTop || incoming.isEmpty()) {
+            if (presentedGroups != incoming) {
+                presentedGroups = incoming
+            }
+            stagedGroups = null
+            return@LaunchedEffect
+        }
+
+        val anchorIdx = listState.firstVisibleItemIndex.coerceIn(0, currentPresented.lastIndex)
+        val prefixStable = incoming.size > anchorIdx &&
+            (0..anchorIdx).all { idx -> incoming[idx].groupKey == currentPresented[idx].groupKey }
+
+        if (prefixStable && stagedGroups == null) {
+            // Only appends below viewport or in-place badge updates — safe to apply immediately.
+            if (presentedGroups != incoming) {
+                presentedGroups = incoming
+            }
+        } else {
+            // Slower provider inserted or reordered higher-ranked item(s) above viewport: keep anchor pinned.
+            stagedGroups = incoming
+        }
+    }
+
+    LaunchedEffect(listState, stagedGroups != null) {
+        if (stagedGroups == null) return@LaunchedEffect
+        snapshotFlow { listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0 }
+            .collect { atTop ->
+                val pending = stagedGroups
+                if (atTop && pending != null) {
+                    presentedGroups = pending
+                    stagedGroups = null
+                }
+            }
+    }
 
     var showFilterSheet by rememberSaveable { mutableStateOf(false) }
     var showSourcesSheet by rememberSaveable { mutableStateOf(false) }
@@ -628,7 +740,9 @@ fun SearchScreen(
 
                 // Single compact tappable failed-source entry (opens SourceDiagnosticsSheet)
                 if (state.hasSearched && state.contentPhase != SearchContentPhase.ALL_SOURCES_DISABLED) {
-                    val failedStatuses = state.providerStatuses.filter { it.terminalState.isFailure }
+                    val failedStatuses = remember(state.providerStatuses) {
+                        state.providerStatuses.filter { it.terminalState.isFailure }
+                    }
                     if (failedStatuses.isNotEmpty() && state.contentPhase != SearchContentPhase.TOTAL_FAILURE) {
                         CompactFailedSourcesBanner(
                             failedStatuses = failedStatuses,
@@ -637,7 +751,23 @@ fun SearchScreen(
                     }
                 }
 
-                // Main scrollable list (Search Home OR Search Results States)
+                val trendingGroups = remember(trending) {
+                    trending.map { item ->
+                        val listing = ProviderListing.fromTorrentResult(item)
+                        CanonicalReleaseGroup.fromListings(
+                            groupKey = listing.canonicalIdentity.storageKey,
+                            identity = listing.canonicalIdentity,
+                            listings = listOf(listing)
+                        )
+                    }
+                }
+
+                // Main scrollable list + scroll-preserving "New results" pill overlay
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                ) {
                 LazyColumn(
                     state = listState,
                     modifier = Modifier
@@ -827,19 +957,11 @@ fun SearchScreen(
                                         }
                                     }
                                     else -> {
-                                        val trendingGroups = trending.map { item ->
-                                            val listing = ProviderListing.fromTorrentResult(item)
-                                            CanonicalReleaseGroup.fromListings(
-                                                groupKey = listing.canonicalIdentity.storageKey,
-                                                identity = listing.canonicalIdentity,
-                                                listings = listOf(listing)
-                                            )
-                                        }
                                         items(trendingGroups, key = { "trend_${it.groupKey}" }) { group ->
-                                            val isSaved = viewModel.isGroupBookmarked(group, bookmarkedIds)
+                                            val isSaved = viewModel.isGroupBookmarked(group, bookmarkedIds, activeMatchKeys)
                                             ReleaseGroupRow(
                                                 group = group,
-                                                isSelected = selectedGroup?.groupKey == group.groupKey,
+                                                isSelected = state.selectedGroupKey == group.groupKey,
                                                 isBookmarked = isSaved,
                                                 onClick = { viewModel.openTorrentDetail(group.toRepresentativeTorrentResult()) },
                                                 onToggleSave = { viewModel.toggleGroupBookmark(group) }
@@ -962,11 +1084,11 @@ fun SearchScreen(
                         SearchContentPhase.STREAMING_RESULTS,
                         SearchContentPhase.PARTIAL_SUCCESS,
                         SearchContentPhase.COMPLETED_SUCCESS -> {
-                            items(groups, key = { it.groupKey }) { group ->
-                                val isSaved = viewModel.isGroupBookmarked(group, bookmarkedIds)
+                            items(visibleGroups, key = { it.groupKey }) { group ->
+                                val isSaved = viewModel.isGroupBookmarked(group, bookmarkedIds, activeMatchKeys)
                                 ReleaseGroupRow(
                                     group = group,
-                                    isSelected = selectedGroup?.groupKey == group.groupKey,
+                                    isSelected = state.selectedGroupKey == group.groupKey,
                                     isBookmarked = isSaved,
                                     onClick = { viewModel.selectGroup(group) },
                                     onToggleSave = { viewModel.toggleGroupBookmark(group) }
@@ -974,6 +1096,81 @@ fun SearchScreen(
                             }
                         }
                     }
+                }
+
+                val showNewResultsPill = stagedGroups != null &&
+                    state.hasSearched &&
+                    !isContextSwitch &&
+                    (state.contentPhase == SearchContentPhase.STREAMING_RESULTS ||
+                        state.contentPhase == SearchContentPhase.PARTIAL_SUCCESS ||
+                        state.contentPhase == SearchContentPhase.COMPLETED_SUCCESS)
+
+                @Composable
+                fun NewResultsPill() {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .padding(top = 8.dp)
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(24.dp))
+                            .clickable {
+                                val pending = stagedGroups
+                                if (pending != null) {
+                                    presentedGroups = pending
+                                    stagedGroups = null
+                                }
+                                scope.launch {
+                                    if (animationsEnabled) {
+                                        listState.animateScrollToItem(0)
+                                    } else {
+                                        listState.scrollToItem(0)
+                                    }
+                                }
+                            }
+                            .testTag("search_new_results_button")
+                    ) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            shape = RoundedCornerShape(18.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
+                            shadowElevation = 4.dp
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.ArrowUpward,
+                                    contentDescription = "Jump to new results",
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = "New results",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (animationsEnabled) {
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = showNewResultsPill,
+                        enter = fadeIn(),
+                        exit = fadeOut(),
+                        modifier = Modifier.align(Alignment.TopCenter)
+                    ) {
+                        NewResultsPill()
+                    }
+                } else if (showNewResultsPill) {
+                    Box(modifier = Modifier.align(Alignment.TopCenter)) {
+                        NewResultsPill()
+                    }
+                }
                 }
             }
 

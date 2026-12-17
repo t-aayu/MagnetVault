@@ -95,7 +95,7 @@ class FirestoreSyncEngine(
     private val _syncStatus = MutableStateFlow<SyncSessionStatus>(SyncSessionStatus.LocalOnly)
     val syncStatus: StateFlow<SyncSessionStatus> = _syncStatus.asStateFlow()
 
-    private val _isOnline = MutableStateFlow(isOnlineProvider())
+    private val _isOnline = MutableStateFlow(true)
     private val _isDraining = MutableStateFlow(false)
     private val _lastSyncedEpochMs = MutableStateFlow<Long?>(null)
 
@@ -136,6 +136,7 @@ class FirestoreSyncEngine(
             return
         }
 
+        _isOnline.value = isOnlineProvider()
         activeObservedUid = normalizedUid
         sessionJob?.cancel()
         sessionJob = scope.launch {

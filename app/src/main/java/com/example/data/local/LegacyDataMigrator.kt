@@ -1,5 +1,6 @@
 package com.example.data.local
 
+import android.os.Trace
 import androidx.room.withTransaction
 import com.example.data.local.db.BookmarkEntity
 import com.example.data.local.db.CustomSiteEntity
@@ -40,26 +41,48 @@ class LegacyDataMigrator(
 ) {
     private val mutex = Mutex()
 
+    @Volatile
+    private var completedStatusCache: MigrationStatusEntity? = null
+
     suspend fun ensureMigrated(): MigrationStatusEntity {
+        completedStatusCache?.let { return it }
         val existing = db.migrationStatusDao().getStatus()
         if (existing?.legacyImportCompleted == true) {
+            completedStatusCache = existing
             return existing
         }
         return mutex.withLock {
-            val recheck = db.migrationStatusDao().getStatus()
-            if (recheck?.legacyImportCompleted == true) {
-                return@withLock recheck
+            completedStatusCache?.let { return@withLock it }
+            Trace.beginSection("mv_legacy_migration")
+            try {
+                val recheck = db.migrationStatusDao().getStatus()
+                if (recheck?.legacyImportCompleted == true) {
+                    completedStatusCache = recheck
+                    return@withLock recheck
+                }
+                val result = runImportInternal()
+                if (result.legacyImportCompleted) {
+                    completedStatusCache = result
+                }
+                result
+            } finally {
+                Trace.endSection()
             }
-            runImportInternal()
         }
     }
 
     suspend fun retryMigration(): MigrationStatusEntity = mutex.withLock {
+        completedStatusCache?.let { return@withLock it }
         val current = db.migrationStatusDao().getStatus()
         if (current?.legacyImportCompleted == true) {
+            completedStatusCache = current
             return@withLock current
         }
-        runImportInternal()
+        val result = runImportInternal()
+        if (result.legacyImportCompleted) {
+            completedStatusCache = result
+        }
+        result
     }
 
     private suspend fun runImportInternal(): MigrationStatusEntity {

@@ -1,6 +1,7 @@
 package com.example.data.network
 
 import android.net.Uri
+import android.os.Trace
 import com.example.model.CustomDnsConfig
 import com.example.model.CustomDnsPreset
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -15,9 +16,12 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.ByteArrayOutputStream
 import java.net.InetAddress
 import java.net.UnknownHostException
+import java.util.LinkedHashMap
 import java.util.Locale
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 enum class DnsRuntimeStatus(val label: String) {
     WORKING("Working"),
@@ -65,7 +69,9 @@ object CustomAppDns : Dns {
     private val DOH_MEDIA_TYPE = "application/dns-message".toMediaType()
     private const val CACHE_TTL_VALID_MS = 5 * 60 * 1000L
     private const val CACHE_TTL_BLOCKED_MS = 3 * 60 * 1000L
-    private const val MAX_CACHE_ENTRIES = 500
+    internal const val MAX_CACHE_ENTRIES = 500
+    private const val WEBVIEW_DOH_IO_TIMEOUT_MS = 600L
+    private const val WEBVIEW_DOH_CALL_TIMEOUT_MS = 750L
 
     private val CLOUDFLARE_ESSENTIAL_HOSTS = setOf(
         "challenges.cloudflare.com",
@@ -76,6 +82,17 @@ object CustomAppDns : Dns {
         val addresses: List<InetAddress>,
         val isBlocked: Boolean,
         val expiresAtMs: Long
+    )
+
+    private data class ConfigState(
+        val generation: Long,
+        val config: CustomDnsConfig,
+        val activeDohHost: String
+    )
+
+    private data class InFlightKey(
+        val generation: Long,
+        val host: String
     )
 
     // Dedicated bootstrap client using System DNS so DoH requests never recurse into CustomAppDns.
@@ -90,11 +107,22 @@ object CustomAppDns : Dns {
             .build()
     }
 
-    @Volatile
-    private var activeConfig: CustomDnsConfig = CustomDnsConfig(preset = CustomDnsPreset.ADGUARD)
+    // Tightly bounded DoH client sharing pool/dispatcher for synchronous WebView shouldInterceptRequest checks.
+    private val webViewDohClient: OkHttpClient by lazy {
+        dohClient.newBuilder()
+            .connectTimeout(WEBVIEW_DOH_IO_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .readTimeout(WEBVIEW_DOH_IO_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .writeTimeout(WEBVIEW_DOH_IO_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .callTimeout(WEBVIEW_DOH_CALL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .build()
+    }
 
     @Volatile
-    private var activeDohHost: String = extractHostLower(CustomDnsPreset.ADGUARD.dohUrl)
+    private var configState: ConfigState = ConfigState(
+        generation = 1L,
+        config = CustomDnsConfig(preset = CustomDnsPreset.ADGUARD),
+        activeDohHost = extractHostLower(CustomDnsPreset.ADGUARD.dohUrl)
+    )
 
     @Volatile
     internal var wireQueryOverride: ((hostname: String, dohUrl: String) -> DnsPacketParseResult?)? = null
@@ -102,19 +130,48 @@ object CustomAppDns : Dns {
     @Volatile
     internal var systemDnsOverride: Dns = Dns.SYSTEM
 
-    private val cache = ConcurrentHashMap<String, CachedEntry>()
-    private val inFlightLocks = ConcurrentHashMap<String, Any>()
+    @Volatile
+    internal var cacheClockMs: () -> Long = { System.currentTimeMillis() }
+
+    private val cacheLock = Any()
+    private val cache = LinkedHashMap<String, CachedEntry>(MAX_CACHE_ENTRIES + 16, 0.75f, true)
+    private val inFlightLookups = ConcurrentHashMap<InFlightKey, CompletableFuture<CachedEntry?>>()
+
+    // Aggregate privacy-safe telemetry counters (never store hostnames or endpoints)
+    internal val cacheHitCount = AtomicLong(0L)
+    internal val cacheMissCount = AtomicLong(0L)
+    internal val cacheLruEvictionCount = AtomicLong(0L)
+    internal val cacheExpiredEvictionCount = AtomicLong(0L)
+    internal val coalescedWaitCount = AtomicLong(0L)
 
     private val _diagnostics = MutableStateFlow(DnsDiagnosticsSnapshot())
     val diagnostics: StateFlow<DnsDiagnosticsSnapshot> = _diagnostics.asStateFlow()
 
-    fun currentConfig(): CustomDnsConfig = activeConfig
+    fun currentConfig(): CustomDnsConfig = configState.config
+
+    internal fun currentConfigGeneration(): Long = configState.generation
+
+    internal fun currentCacheSize(): Int = synchronized(cacheLock) { cache.size }
 
     internal fun resetForTesting() {
         wireQueryOverride = null
         systemDnsOverride = Dns.SYSTEM
-        cache.clear()
-        configure(CustomDnsConfig(preset = CustomDnsPreset.ADGUARD))
+        cacheClockMs = { System.currentTimeMillis() }
+        synchronized(cacheLock) {
+            cache.clear()
+            configState = ConfigState(
+                generation = configState.generation + 1L,
+                config = CustomDnsConfig(preset = CustomDnsPreset.ADGUARD),
+                activeDohHost = extractHostLower(CustomDnsPreset.ADGUARD.dohUrl)
+            )
+        }
+        inFlightLookups.values.forEach { it.complete(null) }
+        inFlightLookups.clear()
+        cacheHitCount.set(0L)
+        cacheMissCount.set(0L)
+        cacheLruEvictionCount.set(0L)
+        cacheExpiredEvictionCount.set(0L)
+        coalescedWaitCount.set(0L)
         _diagnostics.value = DnsDiagnosticsSnapshot()
     }
 
@@ -127,11 +184,18 @@ object CustomAppDns : Dns {
             config.customEndpoint
         }
         val normalized = config.copy(customEndpoint = sanitizedCustom)
-        val changed = normalized != activeConfig
-        activeConfig = normalized
-        activeDohHost = extractHostLower(normalized.activeDohUrl)
-        if (changed) {
-            cache.clear()
+        val changed = synchronized(cacheLock) {
+            val prev = configState
+            val isChanged = normalized != prev.config
+            configState = ConfigState(
+                generation = if (isChanged) prev.generation + 1L else prev.generation,
+                config = normalized,
+                activeDohHost = extractHostLower(normalized.activeDohUrl)
+            )
+            if (isChanged) {
+                cache.clear()
+            }
+            isChanged
         }
         val initialStatus = when {
             isInvalidCustom -> DnsRuntimeStatus.INVALID_CONFIG
@@ -139,18 +203,21 @@ object CustomAppDns : Dns {
             !normalized.isEnabled -> DnsRuntimeStatus.INVALID_CONFIG
             else -> DnsRuntimeStatus.WORKING
         }
-        _diagnostics.value = DnsDiagnosticsSnapshot(
-            status = initialStatus,
-            activePreset = normalized.preset,
-            blockedCount = if (changed) 0 else _diagnostics.value.blockedCount,
-            fallbackCount = if (changed) 0 else _diagnostics.value.fallbackCount,
-            lastFallbackReason = if (initialStatus == DnsRuntimeStatus.INVALID_CONFIG) {
-                "Custom DoH endpoint is empty or not a valid public https:// resolver"
-            } else {
-                null
-            },
-            updatedAtEpochMs = System.currentTimeMillis()
-        )
+        val now = cacheClockMs()
+        _diagnostics.update { prev ->
+            DnsDiagnosticsSnapshot(
+                status = initialStatus,
+                activePreset = normalized.preset,
+                blockedCount = if (changed) 0 else prev.blockedCount,
+                fallbackCount = if (changed) 0 else prev.fallbackCount,
+                lastFallbackReason = if (initialStatus == DnsRuntimeStatus.INVALID_CONFIG) {
+                    "Custom DoH endpoint is empty or not a valid public https:// resolver"
+                } else {
+                    null
+                },
+                updatedAtEpochMs = now
+            )
+        }
     }
 
     /**
@@ -206,16 +273,22 @@ object CustomAppDns : Dns {
 
     override fun lookup(hostname: String): List<InetAddress> {
         val cleanHost = hostname.trim().lowercase(Locale.US).trimEnd('.')
-        val cfg = activeConfig
+        val snapshot = configState
+        val cfg = snapshot.config
         if (cfg.preset == CustomDnsPreset.CUSTOM && cfg.activeDohUrl.isBlank()) {
             recordFallback(cfg.preset, "Invalid DoH configuration; using System DNS")
             return systemDnsOverride.lookup(hostname)
         }
-        if (!cfg.isEnabled || cleanHost.isBlank() || cleanHost == activeDohHost || isIpLiteral(cleanHost)) {
+        if (!cfg.isEnabled || cleanHost.isBlank() || cleanHost == snapshot.activeDohHost || isIpLiteral(cleanHost)) {
             return systemDnsOverride.lookup(hostname)
         }
 
-        val entry = resolveWithCache(cleanHost, cfg.activeDohUrl)
+        val entry = resolveWithCache(
+            cleanHost = cleanHost,
+            dohUrl = cfg.activeDohUrl,
+            generation = snapshot.generation,
+            isWebViewFilter = false
+        )
         if (entry != null) {
             if (entry.isBlocked) {
                 recordBlockedHost(cfg.preset)
@@ -236,12 +309,18 @@ object CustomAppDns : Dns {
      * Safe to invoke from WebViewClient.shouldInterceptRequest (background IO threads).
      */
     fun isHostBlockedByCustomDns(rawHost: String, isMainFrame: Boolean = false): Boolean {
-        val cfg = activeConfig
+        val snapshot = configState
+        val cfg = snapshot.config
         if (!cfg.isEnabled) return false
         val cleanHost = rawHost.trim().lowercase(Locale.US).trimEnd('.')
-        if (cleanHost.isBlank() || cleanHost == activeDohHost || isIpLiteral(cleanHost)) return false
+        if (cleanHost.isBlank() || cleanHost == snapshot.activeDohHost || isIpLiteral(cleanHost)) return false
         if (cleanHost in CLOUDFLARE_ESSENTIAL_HOSTS) return false
-        val entry = resolveWithCache(cleanHost, cfg.activeDohUrl)
+        val entry = resolveWithCache(
+            cleanHost = cleanHost,
+            dohUrl = cfg.activeDohUrl,
+            generation = snapshot.generation,
+            isWebViewFilter = true
+        )
         if (entry == null) {
             recordFallback(cfg.preset, "DoH filter unavailable — allowing WebView fallback")
             return false
@@ -254,7 +333,7 @@ object CustomAppDns : Dns {
     }
 
     private fun recordWorking(preset: CustomDnsPreset) {
-        val now = System.currentTimeMillis()
+        val now = cacheClockMs()
         _diagnostics.update { cur ->
             cur.copy(
                 status = DnsRuntimeStatus.WORKING,
@@ -266,7 +345,7 @@ object CustomAppDns : Dns {
     }
 
     private fun recordBlockedHost(preset: CustomDnsPreset) {
-        val now = System.currentTimeMillis()
+        val now = cacheClockMs()
         _diagnostics.update { cur ->
             cur.copy(
                 status = DnsRuntimeStatus.BLOCKED,
@@ -278,8 +357,8 @@ object CustomAppDns : Dns {
     }
 
     private fun recordFallback(preset: CustomDnsPreset, reason: String) {
-        val now = System.currentTimeMillis()
-        val isInvalid = preset == CustomDnsPreset.CUSTOM && activeConfig.activeDohUrl.isBlank()
+        val now = cacheClockMs()
+        val isInvalid = preset == CustomDnsPreset.CUSTOM && configState.config.activeDohUrl.isBlank()
         _diagnostics.update { cur ->
             cur.copy(
                 status = if (isInvalid) DnsRuntimeStatus.INVALID_CONFIG else DnsRuntimeStatus.FALLBACK,
@@ -394,39 +473,106 @@ object CustomAppDns : Dns {
         )
     }
 
-    private fun resolveWithCache(cleanHost: String, dohUrl: String): CachedEntry? {
-        val now = System.currentTimeMillis()
-        cache[cleanHost]?.let { cached ->
-            if (cached.expiresAtMs > now) return cached
+    private fun getCachedLocked(cleanHost: String, nowMs: Long): CachedEntry? {
+        val cached = cache[cleanHost] ?: return null
+        if (cached.expiresAtMs <= nowMs) {
+            cache.remove(cleanHost)
+            cacheExpiredEvictionCount.incrementAndGet()
+            return null
+        }
+        return cached
+    }
+
+    private fun putCachedLocked(cleanHost: String, entry: CachedEntry, nowMs: Long) {
+        if (cache.size >= MAX_CACHE_ENTRIES && !cache.containsKey(cleanHost)) {
+            val expiredIter = cache.entries.iterator()
+            while (expiredIter.hasNext()) {
+                if (expiredIter.next().value.expiresAtMs <= nowMs) {
+                    expiredIter.remove()
+                    cacheExpiredEvictionCount.incrementAndGet()
+                }
+            }
+            val lruIter = cache.entries.iterator()
+            while (cache.size >= MAX_CACHE_ENTRIES && lruIter.hasNext()) {
+                lruIter.next()
+                lruIter.remove()
+                cacheLruEvictionCount.incrementAndGet()
+            }
+        }
+        cache[cleanHost] = entry
+    }
+
+    private fun resolveWithCache(
+        cleanHost: String,
+        dohUrl: String,
+        generation: Long,
+        isWebViewFilter: Boolean
+    ): CachedEntry? {
+        val now = cacheClockMs()
+        synchronized(cacheLock) {
+            getCachedLocked(cleanHost, now)?.let { cached ->
+                cacheHitCount.incrementAndGet()
+                return cached
+            }
+        }
+        cacheMissCount.incrementAndGet()
+
+        val inFlightKey = InFlightKey(generation, cleanHost)
+        val leaderFuture = CompletableFuture<CachedEntry?>()
+        val existingFuture = inFlightLookups.putIfAbsent(inFlightKey, leaderFuture)
+        if (existingFuture != null) {
+            coalescedWaitCount.incrementAndGet()
+            return try {
+                val shared = if (isWebViewFilter) {
+                    existingFuture.get(WEBVIEW_DOH_CALL_TIMEOUT_MS + 100L, TimeUnit.MILLISECONDS)
+                } else {
+                    existingFuture.get()
+                }
+                if (configState.generation == generation) shared else null
+            } catch (_: Exception) {
+                null
+            }
         }
 
-        val lock = inFlightLocks.computeIfAbsent(cleanHost) { Any() }
-        return try {
-            synchronized(lock) {
-                val refreshedNow = System.currentTimeMillis()
-                cache[cleanHost]?.let { cached ->
-                    if (cached.expiresAtMs > refreshedNow) return cached
-                }
+        Trace.beginSection("mv_dns_wire_lookup")
+        var resolved: CachedEntry? = null
+        try {
+            val recheckNow = cacheClockMs()
+            val cached = synchronized(cacheLock) { getCachedLocked(cleanHost, recheckNow) }
+            if (cached != null) {
+                resolved = cached
+                return cached
+            }
 
-                val parsed = queryDohWire(cleanHost, dohUrl) ?: return null
+            val parsed = queryDohWire(cleanHost, dohUrl, isWebViewFilter = isWebViewFilter)
+            if (parsed != null && configState.generation == generation) {
                 val ttl = if (parsed.isBlocked) CACHE_TTL_BLOCKED_MS else CACHE_TTL_VALID_MS
+                val writeNow = cacheClockMs()
                 val entry = CachedEntry(
                     addresses = parsed.addresses,
                     isBlocked = parsed.isBlocked,
-                    expiresAtMs = System.currentTimeMillis() + ttl
+                    expiresAtMs = writeNow + ttl
                 )
-                if (cache.size >= MAX_CACHE_ENTRIES) {
-                    cache.clear()
+                synchronized(cacheLock) {
+                    if (configState.generation == generation) {
+                        putCachedLocked(cleanHost, entry, writeNow)
+                        resolved = entry
+                    }
                 }
-                cache[cleanHost] = entry
-                entry
             }
+            return resolved
         } finally {
-            inFlightLocks.remove(cleanHost)
+            leaderFuture.complete(resolved)
+            inFlightLookups.remove(inFlightKey, leaderFuture)
+            Trace.endSection()
         }
     }
 
-    private fun queryDohWire(hostname: String, dohUrl: String): DnsPacketParseResult? {
+    private fun queryDohWire(
+        hostname: String,
+        dohUrl: String,
+        isWebViewFilter: Boolean = false
+    ): DnsPacketParseResult? {
         wireQueryOverride?.let { override ->
             return override(hostname, dohUrl)
         }
@@ -438,8 +584,9 @@ object CustomAppDns : Dns {
             .header("Content-Type", "application/dns-message")
             .build()
 
+        val client = if (isWebViewFilter) webViewDohClient else dohClient
         return try {
-            dohClient.newCall(request).execute().use { response ->
+            client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) return null
                 val bodyBytes = response.body?.bytes() ?: return null
                 parseDnsResponsePacket(bodyBytes)

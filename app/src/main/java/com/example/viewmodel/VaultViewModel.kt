@@ -2,6 +2,7 @@ package com.example.viewmodel
 
 import android.content.ContentResolver
 import android.net.Uri
+import android.os.Trace
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -23,8 +24,14 @@ import com.example.model.MirrorConfig
 import com.example.model.ProviderListing
 import com.example.model.SearchHistoryRecord
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -34,11 +41,16 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
 enum class VaultSortOption(val label: String) {
     RECENTLY_SAVED("Recently Saved"),
@@ -58,11 +70,20 @@ data class VaultFilterState(
     val selectedCollectionId: String? = null
 )
 
+@OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
 class VaultViewModel(
     private val cloudSyncRepo: CloudSyncRepository,
     private val prefsStore: LocalPrefsStore? = null,
-    private val indexerRepo: IndexerAggregatorRepository? = null
+    private val indexerRepo: IndexerAggregatorRepository? = null,
+    private val computeDispatcher: CoroutineDispatcher = Dispatchers.Default
 ) : ViewModel() {
+
+    companion object {
+        private const val SEARCH_DEBOUNCE_MS = 140L
+        private const val INLINE_SORT_THRESHOLD = 64
+    }
+
+    internal val filterAndSortExecutionCount = AtomicInteger(0)
 
     private val _events = MutableSharedFlow<VaultUiEvent>()
     val events: SharedFlow<VaultUiEvent> = _events.asSharedFlow()
@@ -143,32 +164,96 @@ class VaultViewModel(
                 initialValue = emptyList()
             )
 
+    private val debouncedVaultQueryFlow: Flow<String> = _filterState
+        .map { it.query }
+        .distinctUntilChanged()
+        .debounce { query -> if (query.isBlank()) 0L else SEARCH_DEBOUNCE_MS }
+        .distinctUntilChanged()
+
+    private val sortAndCollectionFlow: Flow<Pair<VaultSortOption, String?>> = _filterState
+        .map { it.sortOption to it.selectedCollectionId }
+        .distinctUntilChanged()
+
     val filteredBookmarks: StateFlow<List<BookmarkWithCollections>> = combine(
         bookmarksWithCollectionsState,
-        _filterState
-    ) { state, filter ->
+        debouncedVaultQueryFlow,
+        sortAndCollectionFlow
+    ) { state, query, sortAndCollection ->
+        Triple(state, query, sortAndCollection)
+    }.mapLatest { (state, query, sortAndCollection) ->
+        val (sortOption, selectedCollectionId) = sortAndCollection
         val all = (state as? UiState.Success)?.data ?: emptyList()
-        val q = filter.query.trim()
-        val filtered = all.filter { item ->
-            val matchesQuery = q.isBlank() ||
-                item.bookmark.title.contains(q, ignoreCase = true) ||
-                item.bookmark.source.contains(q, ignoreCase = true) ||
-                item.bookmark.canonicalHashHex.contains(q, ignoreCase = true)
-            val matchesCollection = filter.selectedCollectionId == null ||
-                item.collections.any { it.collectionId == filter.selectedCollectionId }
-            matchesQuery && matchesCollection
+        if (all.isEmpty()) {
+            return@mapLatest emptyList()
         }
-        when (filter.sortOption) {
-            VaultSortOption.RECENTLY_SAVED -> filtered.sortedByDescending { it.bookmark.updatedAtEpochMs }
-            VaultSortOption.SEEDERS -> filtered.sortedByDescending { it.bookmark.seeders }
-            VaultSortOption.SIZE -> filtered.sortedByDescending { it.bookmark.sizeBytes }
-            VaultSortOption.TITLE -> filtered.sortedBy { it.bookmark.title.lowercase() }
+        if (all.size <= INLINE_SORT_THRESHOLD) {
+            filterAndSortVaultBookmarks(all, query, sortOption, selectedCollectionId)
+        } else {
+            withContext(computeDispatcher) {
+                currentCoroutineContext().ensureActive()
+                filterAndSortVaultBookmarks(all, query, sortOption, selectedCollectionId)
+            }
         }
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000L),
         initialValue = emptyList()
     )
+
+    private suspend fun filterAndSortVaultBookmarks(
+        all: List<BookmarkWithCollections>,
+        rawQuery: String,
+        sortOption: VaultSortOption,
+        selectedCollectionId: String?
+    ): List<BookmarkWithCollections> {
+        Trace.beginSection("mv_vault_filter_sort")
+        try {
+            filterAndSortExecutionCount.incrementAndGet()
+            val q = rawQuery.trim()
+            val hasQuery = q.isNotEmpty()
+            val hasCollection = selectedCollectionId != null
+            val filtered = if (!hasQuery && !hasCollection) {
+                all
+            } else {
+                val out = ArrayList<BookmarkWithCollections>(all.size)
+                val ctx = currentCoroutineContext()
+                for (index in all.indices) {
+                    if ((index and 127) == 0) ctx.ensureActive()
+                    val item = all[index]
+                    val matchesQuery = !hasQuery ||
+                        item.bookmark.title.contains(q, ignoreCase = true) ||
+                        item.bookmark.source.contains(q, ignoreCase = true) ||
+                        item.bookmark.canonicalHashHex.contains(q, ignoreCase = true)
+                    val matchesCollection = !hasCollection ||
+                        item.collections.any { it.collectionId == selectedCollectionId }
+                    if (matchesQuery && matchesCollection) {
+                        out.add(item)
+                    }
+                }
+                out
+            }
+
+            currentCoroutineContext().ensureActive()
+            return when (sortOption) {
+                VaultSortOption.RECENTLY_SAVED -> filtered.sortedByDescending { it.bookmark.updatedAtEpochMs }
+                VaultSortOption.SEEDERS -> filtered.sortedByDescending { it.bookmark.seeders }
+                VaultSortOption.SIZE -> filtered.sortedByDescending { it.bookmark.sizeBytes }
+                VaultSortOption.TITLE -> {
+                    val keyed = ArrayList<Pair<BookmarkWithCollections, String>>(filtered.size)
+                    val ctx = currentCoroutineContext()
+                    for (index in filtered.indices) {
+                        if ((index and 127) == 0) ctx.ensureActive()
+                        val item = filtered[index]
+                        keyed.add(item to item.bookmark.title.lowercase(Locale.ROOT))
+                    }
+                    keyed.sortBy { it.second }
+                    keyed.map { it.first }
+                }
+            }
+        } finally {
+            Trace.endSection()
+        }
+    }
 
     val historyState: StateFlow<UiState<List<SearchHistoryRecord>>> =
         cloudSyncRepo.observeSearchHistory()

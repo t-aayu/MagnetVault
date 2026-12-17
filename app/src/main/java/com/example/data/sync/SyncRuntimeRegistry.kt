@@ -3,6 +3,7 @@ package com.example.data.sync
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Trace
 import com.example.data.auth.GoogleAuthManager
 import com.example.data.local.LegacyDataMigrator
 import com.example.data.local.LocalPrefsStore
@@ -35,31 +36,36 @@ object SyncRuntimeRegistry {
     }
 
     private fun createContainer(appContext: Context): VaultRuntimeContainer {
-        val db = MagnetVaultDatabase.getInstance(appContext)
-        val prefsStore = LocalPrefsStore(appContext)
-        val migrator = LegacyDataMigrator(db, prefsStore)
-        val localRepo = VaultLocalRepository(db, migrator)
-        val gateway = if (GoogleAuthManager.isFirebaseConfigured(appContext)) {
-            FirebaseFirestoreGateway.fromContext(appContext)
-        } else {
-            null
+        Trace.beginSection("mv_sync_container_init")
+        try {
+            val db = MagnetVaultDatabase.getInstance(appContext)
+            val prefsStore = LocalPrefsStore(appContext)
+            val migrator = LegacyDataMigrator(db, prefsStore)
+            val localRepo = VaultLocalRepository(db, migrator)
+            val gateway = if (GoogleAuthManager.isFirebaseConfigured(appContext)) {
+                FirebaseFirestoreGateway.fromContext(appContext)
+            } else {
+                null
+            }
+            val syncEngine = FirestoreSyncEngine(
+                db = db,
+                localRepo = localRepo,
+                prefsStore = prefsStore,
+                gateway = gateway,
+                currentAuthUidProvider = { GoogleAuthManager.currentUserOrNull(appContext)?.uid },
+                isOnlineProvider = { isNetworkConnected(appContext) },
+                workScheduler = WorkManagerSyncScheduler(appContext)
+            )
+            return VaultRuntimeContainer(
+                db = db,
+                prefsStore = prefsStore,
+                migrator = migrator,
+                localRepo = localRepo,
+                syncEngine = syncEngine
+            )
+        } finally {
+            Trace.endSection()
         }
-        val syncEngine = FirestoreSyncEngine(
-            db = db,
-            localRepo = localRepo,
-            prefsStore = prefsStore,
-            gateway = gateway,
-            currentAuthUidProvider = { GoogleAuthManager.currentUserOrNull(appContext)?.uid },
-            isOnlineProvider = { isNetworkConnected(appContext) },
-            workScheduler = WorkManagerSyncScheduler(appContext)
-        )
-        return VaultRuntimeContainer(
-            db = db,
-            prefsStore = prefsStore,
-            migrator = migrator,
-            localRepo = localRepo,
-            syncEngine = syncEngine
-        )
     }
 
     fun isNetworkConnected(context: Context): Boolean {

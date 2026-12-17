@@ -213,7 +213,7 @@ private fun MainAppShell(
     val appContext = context.applicationContext
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
-    val credentialManager = remember(context) { CredentialManager.create(context) }
+    val credentialManagerDelegate = remember(context) { lazy { CredentialManager.create(context) } }
     val telemetry = LocalTelemetryColors.current
 
     val runtimeContainer = remember(appContext) { SyncRuntimeRegistry.getContainer(appContext) }
@@ -238,10 +238,6 @@ private fun MainAppShell(
     val searchVm: SearchViewModel = viewModel(
         key = "search_$sessionKey",
         factory = SearchViewModel.Factory(indexerRepo, cloudSyncRepo)
-    )
-    val vaultVm: VaultViewModel = viewModel(
-        key = "vault_$sessionKey",
-        factory = VaultViewModel.Factory(cloudSyncRepo, prefsStore, indexerRepo)
     )
     val settingsVm: SettingsViewModel = viewModel(
         key = "settings_$sessionKey",
@@ -621,7 +617,7 @@ private fun MainAppShell(
                                 onSignInSuccess = onRefreshAuthUser,
                                 onSignOut = {
                                     runtimeContainer.syncEngine.stopSessionForSignOut(userUid)
-                                    GoogleAuthManager.signOut(credentialManager, scope) {
+                                    GoogleAuthManager.signOut(credentialManagerDelegate.value, scope) {
                                         onRefreshAuthUser()
                                     }
                                 },
@@ -683,10 +679,15 @@ private fun MainAppShell(
                                     onShowMessage = ::showMessage
                                 )
 
-                                AppDestination.VAULT -> VaultScreen(
-                                    viewModel = vaultVm,
-                                    currentUserUid = userUid,
-                                    torrentBoxOpenMode = torrentBoxOpenMode,
+                                AppDestination.VAULT -> {
+                                    val vaultVm: VaultViewModel = viewModel(
+                                        key = "vault_$sessionKey",
+                                        factory = VaultViewModel.Factory(cloudSyncRepo, prefsStore, indexerRepo)
+                                    )
+                                    VaultScreen(
+                                        viewModel = vaultVm,
+                                        currentUserUid = userUid,
+                                        torrentBoxOpenMode = torrentBoxOpenMode,
                                     onOpenLocalClient = { title, magnet ->
                                         applyHandoffFeedback(handoffController.openLocalClient(title, magnet))
                                     },
@@ -725,9 +726,10 @@ private fun MainAppShell(
                                         navigateToDestination(AppDestination.SEARCH)
                                         searchVm.runSearchFromHistory(query, cat)
                                     },
-                                    onShowMessage = ::showMessage,
-                                    onShowUndoMessage = ::showUndoMessage
-                                )
+                                        onShowMessage = ::showMessage,
+                                        onShowUndoMessage = ::showUndoMessage
+                                    )
+                                }
 
                                 AppDestination.SITES -> InAppBrowserScreen(
                                     cloudSyncRepo = cloudSyncRepo,

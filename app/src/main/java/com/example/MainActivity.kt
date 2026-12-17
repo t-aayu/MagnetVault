@@ -3,6 +3,7 @@ package com.example
 import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
+import android.os.Trace
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -54,17 +55,22 @@ class MainActivity : ComponentActivity() {
     private var incomingShareState by mutableStateOf<IncomingShareRequest?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
-        )
-        incomingShareState = ShareIntentParser.extract(
-            intent = intent,
-            isRestoredInstance = savedInstanceState != null
-        )
-        setContent {
-            MagnetVaultApp(incomingShare = incomingShareState)
+        Trace.beginSection("mv_main_oncreate")
+        try {
+            super.onCreate(savedInstanceState)
+            enableEdgeToEdge(
+                statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+                navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
+            )
+            incomingShareState = ShareIntentParser.extract(
+                intent = intent,
+                isRestoredInstance = savedInstanceState != null
+            )
+            setContent {
+                MagnetVaultApp(incomingShare = incomingShareState)
+            }
+        } finally {
+            Trace.endSection()
         }
     }
 

@@ -50,7 +50,9 @@ data class SearchSessionSnapshot(
     val groups: List<CanonicalReleaseGroup> = emptyList(),
     val statuses: List<IndexerSearchStatus> = emptyList(),
     val aliasToCanonicalKey: Map<String, String> = emptyMap(),
-    val coveredSources: Set<IndexerSource> = emptySet()
+    val coveredSources: Set<IndexerSource> = emptySet(),
+    val groupsVersion: Long = 0L,
+    val statusVersion: Long = 0L
 ) {
     fun resolveGroupKey(rawKey: String?): String? {
         if (rawKey.isNullOrBlank()) return null
@@ -184,7 +186,9 @@ class SearchCoordinator(
                 groups = emptyList(),
                 statuses = sessionStatuses.values.toList(),
                 aliasToCanonicalKey = emptyMap(),
-                coveredSources = covered.toSet()
+                coveredSources = covered.toSet(),
+                groupsVersion = 1L,
+                statusVersion = 1L
             )
         }
 
@@ -252,7 +256,7 @@ class SearchCoordinator(
                     webSearchUrl = webUrl,
                     terminalState = ProviderTerminalState.DISABLED
                 )
-                publishSnapshotLocked(targetSessionId)
+                publishSnapshotLocked(targetSessionId, rebuildGroups = false)
                 return@withLock false
             }
             if (!adapter.supportsCategory(category)) {
@@ -263,7 +267,7 @@ class SearchCoordinator(
                     webSearchUrl = webUrl,
                     terminalState = ProviderTerminalState.UNSUPPORTED_CATEGORY
                 )
-                publishSnapshotLocked(targetSessionId)
+                publishSnapshotLocked(targetSessionId, rebuildGroups = false)
                 return@withLock false
             }
 
@@ -277,7 +281,7 @@ class SearchCoordinator(
                 terminalState = ProviderTerminalState.LOADING,
                 isRetrying = true
             )
-            publishSnapshotLocked(targetSessionId)
+            publishSnapshotLocked(targetSessionId, rebuildGroups = false)
             true
         }
 
@@ -358,11 +362,12 @@ class SearchCoordinator(
 
         stateMutex.withLock {
             if (_snapshots.value.sessionId != sessionId || activeSelectionKey != resolvedKey) return@withLock
-            sessionMagnetOverrides[resolvedKey] = MagnetResolutionState.Resolving(
+            val resolvingState = MagnetResolutionState.Resolving(
                 selectionId = resolvedKey,
                 source = group.primarySource
             )
-            publishSnapshotLocked(sessionId)
+            sessionMagnetOverrides[resolvedKey] = resolvingState
+            publishMagnetOverrideOnlyLocked(sessionId, resolvedKey, resolvingState)
         }
 
         activeMagnetJob = scope.launch(ioDispatcher) {
@@ -440,15 +445,16 @@ class SearchCoordinator(
                         activeSelectionKey = newKey
                     }
                     sessionMagnetOverrides[newKey] = upgradedState
-                    publishSnapshotLocked(sessionId)
+                    publishSnapshotLocked(sessionId, rebuildGroups = true)
                 } else {
                     val errMsg = lastError?.localizedMessage?.takeIf { it.isNotBlank() }
                         ?: "Could not resolve magnet link from ${group.primarySource.displayName} mirrors"
-                    sessionMagnetOverrides[resolvedKey] = MagnetResolutionState.Failed(
+                    val failedState = MagnetResolutionState.Failed(
                         selectionId = resolvedKey,
                         message = errMsg
                     )
-                    publishSnapshotLocked(sessionId)
+                    sessionMagnetOverrides[resolvedKey] = failedState
+                    publishMagnetOverrideOnlyLocked(sessionId, resolvedKey, failedState)
                 }
             }
         }
@@ -502,10 +508,13 @@ class SearchCoordinator(
     ) {
         stateMutex.withLock {
             if (_snapshots.value.sessionId != sessionId) return@withLock
-            sessionListings.removeAll { it.source == source }
-            sessionListings.addAll(listings)
+            val removedAny = sessionListings.removeAll { it.source == source }
+            if (listings.isNotEmpty()) {
+                sessionListings.addAll(listings)
+            }
             sessionStatuses[source] = status
-            publishSnapshotLocked(sessionId)
+            val groupsChanged = removedAny || listings.isNotEmpty()
+            publishSnapshotLocked(sessionId, rebuildGroups = groupsChanged)
         }
     }
 
@@ -525,26 +534,48 @@ class SearchCoordinator(
                 }
             }
             if (changed) {
-                publishSnapshotLocked(sessionId)
+                publishSnapshotLocked(sessionId, rebuildGroups = false)
             }
         }
     }
 
-    private fun publishSnapshotLocked(sessionId: Long) {
+    private fun publishSnapshotLocked(sessionId: Long, rebuildGroups: Boolean = true) {
         val existing = _snapshots.value
         if (existing.sessionId != sessionId) return
 
-        val grouped = buildCanonicalGroups(
-            listings = sessionListings,
-            aliasMap = sessionAliasMap,
-            overrides = sessionMagnetOverrides
-        )
+        val grouped = if (rebuildGroups) {
+            buildCanonicalGroups(
+                listings = sessionListings,
+                aliasMap = sessionAliasMap,
+                overrides = sessionMagnetOverrides
+            )
+        } else {
+            existing.groups
+        }
         val statusesList = sessionStatuses.values.toList()
         _snapshots.value = existing.copy(
             isSearching = statusesList.any { it.isLoading },
             groups = grouped,
             statuses = statusesList,
-            aliasToCanonicalKey = sessionAliasMap.toMap()
+            aliasToCanonicalKey = if (rebuildGroups) sessionAliasMap.toMap() else existing.aliasToCanonicalKey,
+            groupsVersion = if (rebuildGroups) existing.groupsVersion + 1L else existing.groupsVersion,
+            statusVersion = existing.statusVersion + 1L
+        )
+    }
+
+    private fun publishMagnetOverrideOnlyLocked(
+        sessionId: Long,
+        targetGroupKey: String,
+        overrideState: MagnetResolutionState
+    ) {
+        val existing = _snapshots.value
+        if (existing.sessionId != sessionId) return
+        val updatedGroups = existing.groups.map { grp ->
+            if (grp.groupKey == targetGroupKey) grp.copy(magnetState = overrideState) else grp
+        }
+        _snapshots.value = existing.copy(
+            groups = updatedGroups,
+            statusVersion = existing.statusVersion + 1L
         )
     }
 
